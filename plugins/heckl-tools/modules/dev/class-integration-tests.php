@@ -69,6 +69,7 @@ class Radical_Socials_Integration_Tests {
 			'heckl_following_favorites',
 			'heckl_last_feed_fetch',
 			'heckl_wpcom_access_token',
+			'heckl_following_public',
 		] );
 		$original_user_id = get_current_user_id();
 
@@ -84,6 +85,9 @@ class Radical_Socials_Integration_Tests {
 
 			$this->test_rest_permissions_and_deletes();
 			$this->pass( 'REST permission/delete behavior' );
+
+			$this->test_following_visibility_setting();
+			$this->pass( 'Following visibility setting applies to REST, search, sitemap and oEmbed' );
 
 			$this->test_add_routes_routing();
 			$this->pass( 'Add endpoint routes inputs to the right backend' );
@@ -349,6 +353,92 @@ class Radical_Socials_Integration_Tests {
 		] );
 		$this->assert_same( 200, $response->get_status(), 'RSS delete should succeed for a stored subscription.' );
 		$this->assert_same( [], (array) get_option( 'heckl_rss_subscriptions', [] ), 'RSS delete should remove the stored subscription.' );
+	}
+
+	/**
+	 * The "Show Following to visitors" setting must apply to every route that
+	 * serves feed items, favorites or their taxonomies, not just the templates.
+	 */
+	private function test_following_visibility_setting(): void {
+		$this->ensure_rest_routes();
+
+		$item_id = wp_insert_post( [
+			'post_type'   => 'heckl_feed_item',
+			'post_status' => 'publish',
+			'post_title'  => 'Visibility test item',
+		] );
+		$fav_id  = wp_insert_post( [
+			'post_type'   => 'heckl_favorite',
+			'post_status' => 'publish',
+			'post_title'  => 'Visibility test favorite',
+		] );
+		$this->created_posts[] = (int) $item_id;
+		$this->created_posts[] = (int) $fav_id;
+
+		$term    = wp_insert_term( 'Visibility Test Source', 'heckl_source' );
+		$term_id = is_wp_error( $term ) ? (int) $term->get_error_data() : (int) $term['term_id'];
+		wp_set_object_terms( $item_id, [ $term_id ], 'heckl_source' );
+
+		$routes = [
+			'/wp/v2/heckl_feed_item',
+			'/wp/v2/heckl_feed_item/' . $item_id,
+			'/wp/v2/heckl_favorite',
+			'/wp/v2/heckl_favorite/' . $fav_id,
+			'/wp/v2/heckl_source',
+			'/wp/v2/heckl_source/' . $term_id,
+			'/wp/v2/heckl_feed_type',
+			'/wp/v2/heckl_feed_category',
+		];
+
+		$search_ids = function (): array {
+			$response = $this->rest_request( 'GET', '/wp/v2/search', [
+				'type'    => 'term',
+				'subtype' => 'heckl_source',
+				'search'  => 'Visibility Test',
+			] );
+			return wp_list_pluck( (array) $response->get_data(), 'id' );
+		};
+
+		$sitemap_taxonomies = static function (): array {
+			return array_keys( ( new WP_Sitemaps_Taxonomies() )->get_object_subtypes() );
+		};
+
+		try {
+			// Setting off, logged out: nothing is readable.
+			update_option( 'heckl_following_public', false );
+			wp_set_current_user( 0 );
+
+			foreach ( $routes as $route ) {
+				$status = $this->rest_request( 'GET', $route, [] )->get_status();
+				$this->assert_same( 401, $status, "Logged-out GET {$route} should be rejected while Following is private." );
+			}
+			$this->assert_same( [], $search_ids(), 'Term search should not return feed sources while Following is private.' );
+			$this->assert_true( ! in_array( 'heckl_source', $sitemap_taxonomies(), true ), 'Sitemap should not list feed sources while Following is private.' );
+			$this->assert_same( 0, (int) apply_filters( 'oembed_request_post_id', $item_id, '' ), 'oEmbed should not resolve feed items while Following is private.' );
+			$this->assert_same( 0, (int) apply_filters( 'oembed_request_post_id', $fav_id, '' ), 'oEmbed should not resolve favorites while Following is private.' );
+
+			// Setting off, logged in: everything still works.
+			wp_set_current_user( $this->get_admin_user_id() );
+			foreach ( $routes as $route ) {
+				$status = $this->rest_request( 'GET', $route, [] )->get_status();
+				$this->assert_same( 200, $status, "Logged-in GET {$route} should succeed." );
+			}
+			$this->assert_true( in_array( $term_id, $search_ids(), true ), 'Logged-in term search should return feed sources.' );
+			$this->assert_same( $item_id, (int) apply_filters( 'oembed_request_post_id', $item_id, '' ), 'oEmbed should resolve feed items for logged-in users.' );
+
+			// Setting on, logged out: everything still works.
+			update_option( 'heckl_following_public', true );
+			wp_set_current_user( 0 );
+			foreach ( $routes as $route ) {
+				$status = $this->rest_request( 'GET', $route, [] )->get_status();
+				$this->assert_same( 200, $status, "Logged-out GET {$route} should succeed when Following is public." );
+			}
+			$this->assert_true( in_array( $term_id, $search_ids(), true ), 'Term search should return feed sources when Following is public.' );
+			$this->assert_true( in_array( 'heckl_source', $sitemap_taxonomies(), true ), 'Sitemap should list feed sources when Following is public.' );
+			$this->assert_same( $item_id, (int) apply_filters( 'oembed_request_post_id', $item_id, '' ), 'oEmbed should resolve feed items when Following is public.' );
+		} finally {
+			wp_delete_term( $term_id, 'heckl_source' );
+		}
 	}
 
 	/**

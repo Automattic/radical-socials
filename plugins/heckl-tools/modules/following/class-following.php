@@ -84,6 +84,12 @@ class Radical_Socials_Following {
 		// when the site owner hasn't opted into a public following page.
 		add_action( 'template_redirect', [ __CLASS__, 'gate_following_access' ], 0 );
 
+		// Apply the same visibility setting everywhere else the feed is served.
+		add_filter( 'rest_request_before_callbacks', [ __CLASS__, 'gate_rest_access' ], 10, 3 );
+		add_filter( 'rest_term_search_query', [ __CLASS__, 'gate_rest_term_search' ] );
+		add_filter( 'wp_sitemaps_taxonomies', [ __CLASS__, 'gate_sitemap_taxonomies' ] );
+		add_filter( 'oembed_request_post_id', [ __CLASS__, 'gate_oembed_post_id' ] );
+
 		// Infinite scroll on feed archive pages.
 		add_action( 'wp_enqueue_scripts', [ __CLASS__, 'enqueue_infinite_scroll' ] );
 		add_action( 'template_redirect',  [ __CLASS__, 'maybe_add_block_filter'  ] );
@@ -484,6 +490,10 @@ class Radical_Socials_Following {
 	/** Option name for the "let logged-out visitors see the following page" toggle. */
 	const PUBLIC_OPTION = 'heckl_following_public';
 
+	/** Post types and taxonomies the visibility setting applies to. */
+	const POST_TYPES = [ 'heckl_feed_item', 'heckl_favorite' ];
+	const TAXONOMIES = [ 'heckl_source', 'heckl_feed_type', 'heckl_feed_category' ];
+
 	/**
 	 * Whether the current viewer is allowed to see the following feed and its
 	 * items. Logged-in users always can; logged-out visitors only when the
@@ -513,14 +523,118 @@ class Radical_Socials_Following {
 			return;
 		}
 
-		if ( ! self::is_feed_archive_view() && ! is_singular( [ 'heckl_feed_item', 'heckl_favorite' ] ) ) {
+		global $wp_query;
+
+		// `?post_type[]=heckl_feed_item` queries the feed without setting the
+		// post type archive flag, so check the queried post types as well.
+		$queried_types = array_intersect( (array) $wp_query->get( 'post_type' ), self::POST_TYPES );
+
+		if ( ! $queried_types && ! self::is_feed_archive_view() && ! is_singular( self::POST_TYPES ) ) {
 			return;
 		}
 
-		global $wp_query;
 		$wp_query->set_404();
+
+		// set_404() keeps the feed flag and the queried posts, so the RSS
+		// template (or a theme's 404 template) would still print them.
+		$wp_query->is_feed       = false;
+		$wp_query->posts         = [];
+		$wp_query->post          = null;
+		$wp_query->post_count    = 0;
+		$wp_query->found_posts   = 0;
+		$wp_query->max_num_pages = 0;
+
 		status_header( 404 );
 		nocache_headers();
+	}
+
+	/**
+	 * Apply the visibility setting to the core REST routes for the feed post
+	 * types and taxonomies (`/wp/v2/heckl_feed_item` and friends), which
+	 * never reach template_redirect.
+	 *
+	 * @param mixed           $response Result to send instead of running the route callback.
+	 * @param array           $handler  Route handler.
+	 * @param WP_REST_Request $request  Request.
+	 * @return mixed
+	 */
+	public static function gate_rest_access( $response, $handler, $request ) {
+		if ( is_wp_error( $response ) || self::can_view_following() ) {
+			return $response;
+		}
+
+		$bases = [];
+		foreach ( self::POST_TYPES as $post_type ) {
+			$object = get_post_type_object( $post_type );
+			if ( $object ) {
+				$bases[] = $object->rest_base ?: $post_type;
+			}
+		}
+		foreach ( self::TAXONOMIES as $taxonomy ) {
+			$object = get_taxonomy( $taxonomy );
+			if ( $object ) {
+				$bases[] = $object->rest_base ?: $taxonomy;
+			}
+		}
+
+		$pattern = '#^/wp/v2/(' . implode( '|', array_map( 'preg_quote', $bases ) ) . ')(/|$)#';
+		if ( ! $bases || ! preg_match( $pattern, $request->get_route() ) ) {
+			return $response;
+		}
+
+		return new WP_Error(
+			'rest_forbidden',
+			__( 'Sorry, you are not allowed to view the Following feed.', 'heckl-tools' ),
+			[ 'status' => rest_authorization_required_code() ]
+		);
+	}
+
+	/**
+	 * Leave the feed taxonomies out of `/wp/v2/search?type=term` results for
+	 * viewers who can't see the feed.
+	 */
+	public static function gate_rest_term_search( array $query_args ): array {
+		if ( self::can_view_following() ) {
+			return $query_args;
+		}
+
+		$taxonomies = array_diff( (array) ( $query_args['taxonomy'] ?? [] ), self::TAXONOMIES );
+		if ( $taxonomies ) {
+			$query_args['taxonomy'] = array_values( $taxonomies );
+		} else {
+			// Only feed taxonomies were asked for: match nothing.
+			$query_args['include'] = [ 0 ];
+		}
+
+		return $query_args;
+	}
+
+	/**
+	 * Keep the feed taxonomies out of the sitemap unless the Following page
+	 * is open to visitors. Checks the option only, so the sitemap is the same
+	 * for every viewer.
+	 *
+	 * @param WP_Taxonomy[] $taxonomies Taxonomies keyed by name.
+	 */
+	public static function gate_sitemap_taxonomies( array $taxonomies ): array {
+		if ( get_option( self::PUBLIC_OPTION, false ) ) {
+			return $taxonomies;
+		}
+
+		return array_diff_key( $taxonomies, array_flip( self::TAXONOMIES ) );
+	}
+
+	/**
+	 * No oEmbed response for feed items and favorites the viewer can't see.
+	 *
+	 * @param int $post_id Post the oEmbed request resolved to.
+	 */
+	public static function gate_oembed_post_id( $post_id ) {
+		if ( $post_id && ! self::can_view_following() && in_array( get_post_type( $post_id ), self::POST_TYPES, true ) ) {
+			return 0;
+		}
+
+		return $post_id;
 	}
 
 	/**
