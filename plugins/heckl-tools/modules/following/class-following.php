@@ -544,6 +544,13 @@ class Radical_Socials_Following {
 		$wp_query->found_posts   = 0;
 		$wp_query->max_num_pages = 0;
 
+		// The queried object and the `$post` / `$posts` globals were filled in
+		// before this hook, and template tags used outside the loop read them.
+		$wp_query->queried_object    = null;
+		$wp_query->queried_object_id = 0;
+		$GLOBALS['post']             = null; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+		$GLOBALS['posts']            = []; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+
 		status_header( 404 );
 		nocache_headers();
 	}
@@ -577,7 +584,8 @@ class Radical_Socials_Following {
 			}
 		}
 
-		$pattern = '#^/wp/v2/(' . implode( '|', array_map( 'preg_quote', $bases ) ) . ')(/|$)#';
+		// Case-insensitive, like core's own route matching.
+		$pattern = '#^/wp/v2/(' . implode( '|', array_map( 'preg_quote', $bases ) ) . ')(/|$)#i';
 		if ( ! $bases || ! preg_match( $pattern, $request->get_route() ) ) {
 			return $response;
 		}
@@ -602,8 +610,10 @@ class Radical_Socials_Following {
 		if ( $taxonomies ) {
 			$query_args['taxonomy'] = array_values( $taxonomies );
 		} else {
-			// Only feed taxonomies were asked for: match nothing.
-			$query_args['include'] = [ 0 ];
+			// Only feed taxonomies were asked for: match nothing. An ID that
+			// can't exist, because WP_Term_Query ignores an include of `0`
+			// before WordPress 6.9.
+			$query_args['include'] = [ PHP_INT_MAX ];
 		}
 
 		return $query_args;

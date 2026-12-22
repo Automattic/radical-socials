@@ -388,6 +388,8 @@ class Radical_Socials_Integration_Tests {
 			'/wp/v2/heckl_source/' . $term_id,
 			'/wp/v2/heckl_feed_type',
 			'/wp/v2/heckl_feed_category',
+			'/wp/v2/Heckl_Feed_Item',
+			'/wp/v2/HECKL_SOURCE/' . $term_id,
 		];
 
 		$search_ids = function (): array {
@@ -405,7 +407,9 @@ class Radical_Socials_Integration_Tests {
 
 		try {
 			// Setting off, logged out: nothing is readable.
-			update_option( 'heckl_following_public', false );
+			// 0 and 1, not booleans: the virtualized option store can't return
+			// `false` from `pre_option_*` without falling through to the DB.
+			update_option( 'heckl_following_public', 0 );
 			wp_set_current_user( 0 );
 
 			foreach ( $routes as $route ) {
@@ -427,7 +431,7 @@ class Radical_Socials_Integration_Tests {
 			$this->assert_same( $item_id, (int) apply_filters( 'oembed_request_post_id', $item_id, '' ), 'oEmbed should resolve feed items for logged-in users.' );
 
 			// Setting on, logged out: everything still works.
-			update_option( 'heckl_following_public', true );
+			update_option( 'heckl_following_public', 1 );
 			wp_set_current_user( 0 );
 			foreach ( $routes as $route ) {
 				$status = $this->rest_request( 'GET', $route, [] )->get_status();
